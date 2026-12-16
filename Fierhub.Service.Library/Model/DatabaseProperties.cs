@@ -19,6 +19,9 @@
         public bool Pooling { get; set; }
         public string GetConnection()
         {
+            if (!string.IsNullOrWhiteSpace(DatabaseName) && DatabaseName.Equals("postgresql", StringComparison.OrdinalIgnoreCase))
+                return $"server={Server};port={Port};database={Database};User Id={UserId};password={Password};Timeout={ConnectionTimeout};Connection Lifetime={ConnectionLifetime};Minimum Pool Size={MinPoolSize};Maximum Pool Size={MaxPoolSize};Pooling={Pooling};";
+
             return $"server={Server};port={Port};database={Database};User Id={UserId};password={Password};Connection Timeout={ConnectionTimeout};Connection Lifetime={ConnectionLifetime};Min Pool Size={MinPoolSize};Max Pool Size={MaxPoolSize};Pooling={Pooling};";
         }
     }
