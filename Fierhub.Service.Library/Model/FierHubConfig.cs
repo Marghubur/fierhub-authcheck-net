@@ -58,6 +58,11 @@ namespace Fierhub.Service.Library.Model
         [JsonIgnore]
         private readonly ConcurrentDictionary<string, object> _sectionCache = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
+        internal void ClearSectionCache()
+        {
+            _sectionCache.Clear();
+        }
+
         private static readonly object _lock = new object();
         private static FierHubConfig _instance;
 

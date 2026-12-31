@@ -13,6 +13,7 @@ using Microsoft.IdentityModel.Tokens;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
+using System.Globalization;
 using System.Text;
 
 namespace Fierhub.Service.Library.Service
@@ -127,7 +128,17 @@ namespace Fierhub.Service.Library.Service
             }
             else
             {
-                _logger.LogWarning("[FierHub] No FierHub token found in configuration during FierHubRegistry creation. FierHubConfig singleton initialized with default state.");
+                _logger.LogWarning("[FierHub] No FierHub token found in configuration during FierHubRegistry creation. Applying any local configuration overrides to FierHubConfig singleton.");
+                var singletonInstance = FierHubConfig.Instance();
+                ApplyLocalOverrides(singletonInstance);
+                singletonInstance.ClearSectionCache();
+                FierHubConfig.SetInstance(singletonInstance);
+
+                if (singletonInstance.JwtSecret != null && !string.IsNullOrEmpty(singletonInstance.JwtSecret.Key))
+                {
+                    _logger.LogInformation("[FierHub] Registering JWT Token Service with local signing key.");
+                    RegisterJWTTokenService(singletonInstance.JwtSecret.Key);
+                }
             }
         }
 
@@ -293,6 +304,9 @@ namespace Fierhub.Service.Library.Service
                 }
             }
 
+            // 6. Apply local appsettings.json overrides (local takes precedence over FierHub token config)
+            ApplyLocalOverrides(fierHubConfig);
+
             // Update thread-safe singleton FierHubConfig
             var singletonInstance = FierHubConfig.Instance();
             singletonInstance.Token = fierHubConfig.Token;
@@ -302,6 +316,7 @@ namespace Fierhub.Service.Library.Service
             singletonInstance.KafkaServerDetail = fierHubConfig.KafkaServerDetail;
             singletonInstance.AdditionalDetails = fierHubConfig.AdditionalDetails;
             singletonInstance.IsReady = true;
+            singletonInstance.ClearSectionCache();
 
             FierHubConfig.SetInstance(singletonInstance);
 
@@ -384,6 +399,236 @@ namespace Fierhub.Service.Library.Service
             {
                 options.JsonSerializerOptions.PropertyNameCaseInsensitive = false;
             });
+        }
+
+        #endregion
+
+        #region LOCAL_CONFIGURATION_OVERRIDES
+
+        private static readonly JsonMergeSettings LocalOverrideMergeSettings = new JsonMergeSettings
+        {
+            MergeArrayHandling = MergeArrayHandling.Replace,
+            MergeNullValueHandling = MergeNullValueHandling.Ignore
+        };
+
+        private IConfigurationSection GetLocalSection(string sectionName)
+        {
+            var rootSection = _builder.Configuration.GetSection(sectionName);
+            if (rootSection.Exists())
+            {
+                return rootSection;
+            }
+
+            var fierHubSection = _builder.Configuration.GetSection($"FierHub:{sectionName}");
+            if (fierHubSection.Exists())
+            {
+                return fierHubSection;
+            }
+
+            var fireHubSection = _builder.Configuration.GetSection($"FireHub:{sectionName}");
+            if (fireHubSection.Exists())
+            {
+                return fireHubSection;
+            }
+
+            return null;
+        }
+
+        private void ApplyLocalOverrides(FierHubConfig config)
+        {
+            if (config == null || _builder?.Configuration == null)
+            {
+                return;
+            }
+
+            // 1. Authorize (replace Routes array when defined locally)
+            var authorizeSection = GetLocalSection(nameof(FierHubConfig.Authorize));
+            if (authorizeSection != null)
+            {
+                var routesSection = authorizeSection.GetSection(nameof(FierHubConfig.AuthorizeModel.Routes));
+                if (routesSection.Exists())
+                {
+                    var localRoutes = routesSection.GetChildren()
+                        .OrderBy(c => int.TryParse(c.Key, out var idx) ? idx : int.MaxValue)
+                        .Select(c => c.Value)
+                        .Where(v => v != null)
+                        .ToList();
+
+                    config.Authorize ??= new FierHubConfig.AuthorizeModel();
+                    config.Authorize.Routes = localRoutes;
+                    _logger?.LogInformation("[FierHub] Local override applied for 'Authorize:Routes' ({Count} route(s)).", localRoutes.Count);
+                }
+            }
+
+            // 2. JwtSecret (field-level merge)
+            var jwtSection = GetLocalSection(nameof(FierHubConfig.JwtSecret));
+            if (jwtSection != null)
+            {
+                var localJwtToken = ConvertSectionToJToken(jwtSection) as JObject;
+                if (localJwtToken != null && localJwtToken.HasValues)
+                {
+                    var baseJwtToken = config.JwtSecret != null
+                        ? JObject.FromObject(config.JwtSecret)
+                        : new JObject();
+
+                    baseJwtToken.Merge(localJwtToken, LocalOverrideMergeSettings);
+                    config.JwtSecret = baseJwtToken.ToObject<TokenRequestBody>();
+                    if (config.JwtSecret != null)
+                    {
+                        config.JwtSecret.IsPrimary = true;
+                    }
+
+                    _logger?.LogInformation("[FierHub] Local override applied for 'JwtSecret' (field(s): {Fields}).",
+                        string.Join(", ", localJwtToken.Properties().Select(p => p.Name)));
+                }
+            }
+
+            // 3. ConnectionStrings (key-level override)
+            var connSection = GetLocalSection(nameof(FierHubConfig.ConnectionStrings));
+            if (connSection != null)
+            {
+                config.ConnectionStrings ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var child in connSection.GetChildren())
+                {
+                    if (child.Value != null)
+                    {
+                        config.ConnectionStrings[child.Key] = child.Value;
+                        _logger?.LogInformation("[FierHub] Local override applied for 'ConnectionStrings:{Key}'.", child.Key);
+                    }
+                }
+            }
+
+            // 4. KafkaServerDetail (field-level merge)
+            var kafkaSection = GetLocalSection(nameof(FierHubConfig.KafkaServerDetail));
+            if (kafkaSection != null)
+            {
+                var localKafkaToken = ConvertSectionToJToken(kafkaSection) as JObject;
+                if (localKafkaToken != null && localKafkaToken.HasValues)
+                {
+                    var baseKafkaToken = config.KafkaServerDetail != null
+                        ? JObject.FromObject(config.KafkaServerDetail)
+                        : new JObject();
+
+                    baseKafkaToken.Merge(localKafkaToken, LocalOverrideMergeSettings);
+                    config.KafkaServerDetail = baseKafkaToken.ToObject<KafkaServerDetailModel>();
+
+                    _logger?.LogInformation("[FierHub] Local override applied for 'KafkaServerDetail' (field(s): {Fields}).",
+                        string.Join(", ", localKafkaToken.Properties().Select(p => p.Name)));
+                }
+            }
+
+            // 5. AdditionalDetails (deep JSON merge for AdditionalConfig and any existing FierHub extra keys)
+            config.AdditionalDetails ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var candidateKeys = new HashSet<string>(config.AdditionalDetails.Keys, StringComparer.OrdinalIgnoreCase)
+            {
+                "AdditionalConfig"
+            };
+
+            foreach (var key in candidateKeys)
+            {
+                var localExtraSection = GetLocalSection(key);
+                if (localExtraSection == null)
+                {
+                    continue;
+                }
+
+                var localToken = ConvertSectionToJToken(localExtraSection);
+                if (localToken == null || localToken.Type == JTokenType.Null)
+                {
+                    continue;
+                }
+
+                if (config.AdditionalDetails.TryGetValue(key, out var existingJson) &&
+                    !string.IsNullOrWhiteSpace(existingJson) &&
+                    localToken is JObject localObj)
+                {
+                    try
+                    {
+                        var existingToken = JToken.Parse(existingJson);
+                        if (existingToken is JObject existingObj)
+                        {
+                            existingObj.Merge(localObj, LocalOverrideMergeSettings);
+                            config.AdditionalDetails[key] = existingObj.ToString(Formatting.None);
+                            _logger?.LogInformation("[FierHub] Local deep merge override applied for '{Key}'.", key);
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        // Fall through to replace when existing value is not a JSON object
+                    }
+                }
+
+                config.AdditionalDetails[key] = localToken.Type == JTokenType.String
+                    ? localToken.ToString()
+                    : localToken.ToString(Formatting.None);
+                _logger?.LogInformation("[FierHub] Local override applied for '{Key}'.", key);
+            }
+        }
+
+        private static JToken ConvertSectionToJToken(IConfigurationSection section)
+        {
+            var children = section.GetChildren().ToList();
+            if (children.Count == 0)
+            {
+                return ParseLeafValue(section.Value);
+            }
+
+            bool isArray = children.All(c => int.TryParse(c.Key, out var idx) && idx >= 0);
+            if (isArray)
+            {
+                var indexed = children
+                    .Select(c => (Index: int.Parse(c.Key), Section: c))
+                    .OrderBy(x => x.Index)
+                    .ToList();
+
+                if (indexed.Select((x, i) => x.Index == i).All(match => match))
+                {
+                    var array = new JArray();
+                    foreach (var item in indexed)
+                    {
+                        array.Add(ConvertSectionToJToken(item.Section));
+                    }
+                    return array;
+                }
+            }
+
+            var obj = new JObject();
+            foreach (var child in children)
+            {
+                obj[child.Key] = ConvertSectionToJToken(child);
+            }
+            return obj;
+        }
+
+        private static JToken ParseLeafValue(string value)
+        {
+            if (value == null)
+            {
+                return JValue.CreateNull();
+            }
+
+            if (bool.TryParse(value, out var boolVal))
+            {
+                return new JValue(boolVal);
+            }
+
+            // Preserve strings with leading zeros (e.g., "00123") as strings
+            if (value == "0" || (value.Length > 0 && !value.StartsWith("0") && !value.StartsWith("-0")))
+            {
+                if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var longVal))
+                {
+                    return new JValue(longVal);
+                }
+            }
+
+            if ((value.Contains('.') || value.Contains('e') || value.Contains('E')) &&
+                double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var doubleVal))
+            {
+                return new JValue(doubleVal);
+            }
+
+            return new JValue(value);
         }
 
         #endregion

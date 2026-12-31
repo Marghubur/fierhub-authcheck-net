@@ -3,7 +3,6 @@ using Fierhub.Service.Library.Model;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
-using Newtonsoft.Json;
 
 namespace Fierhub.Service.Library.Middleware
 {
